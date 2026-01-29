@@ -1,0 +1,1255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SMRPG Battle Demo - Web Version</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Courier New', monospace;
+            overflow: hidden;
+        }
+        
+        #gameContainer {
+            position: relative;
+        }
+        
+        canvas {
+            border: 2px solid #444;
+            display: block;
+            image-rendering: pixelated;
+        }
+        
+        #instructions {
+            position: absolute;
+            bottom: -80px;
+            left: 0;
+            right: 0;
+            color: #fff;
+            text-align: center;
+            font-size: 12px;
+            line-height: 1.5;
+        }
+        
+        #instructions p {
+            margin: 3px 0;
+        }
+    </style>
+</head>
+<body>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="800" height="600"></canvas>
+        <div id="instructions">
+            <p><strong>Main Menu:</strong> 1-4: Battles | 5-8: Party Presets | R: Reset | ESC: Quit</p>
+            <p><strong>Battle:</strong> Arrow Keys: Navigate | SPACE: Action/Timing | S: Mash | SHIFT: Charge</p>
+        </div>
+    </div>
+
+    <script>
+        // ===== GAME CONSTANTS =====
+        const SCREEN_WIDTH = 800;
+        const SCREEN_HEIGHT = 600;
+        const FPS = 60;
+        
+        // Colors
+        const BLACK = '#000000';
+        const WHITE = '#FFFFFF';
+        const RED = '#FF0000';
+        const GREEN = '#00FF00';
+        const BLUE = '#0000FF';
+        const YELLOW = '#FFFF00';
+        const GRAY = '#808080';
+        const PURPLE = '#800080';
+        const ORANGE = '#FFA500';
+        const CYAN = '#00FFFF';
+        const PINK = '#FFC0CB';
+        
+        // Canvas setup
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        
+        // Retro sound effects
+        function playBeep(freq, duration = 0.1, volume = 0.5) {
+            const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            oscillator.type = 'sine';
+            oscillator.frequency.value = freq;
+            gainNode.gain.value = volume;
+            oscillator.start();
+            setTimeout(() => {
+                oscillator.stop();
+            }, duration * 1000);
+        }
+        
+        const playPerfect = () => playBeep(880, 0.1);
+        const playGood = () => playBeep(660, 0.1);
+        const playMiss = () => playBeep(220, 0.1);
+        const playHit = () => playBeep(440, 0.05);
+        const playBlock = () => playBeep(550, 0.1);
+        
+        // ===== ACTION COMMAND CLASS =====
+        class ActionCommand {
+            constructor(name, animFrames = 120, perfectWindow = [50, 57], goodWindows = [[42, 50], [57, 65]],
+                        inputType = 'press', shrinkTable = [], maxHits = 1, cooldownFrames = 0,
+                        damageType = 'weapon', fpCost = 0, perfectMult = 2.0, goodMult = 1.5, missMult = 1.0,
+                        targetType = 'single', status = null, statusChance = 0.0) {
+                this.name = name;
+                this.animFrames = animFrames;
+                this.perfectWindow = perfectWindow;
+                this.goodWindows = goodWindows;
+                this.inputType = inputType;
+                this.shrinkTable = shrinkTable;
+                this.maxHits = maxHits;
+                this.cooldownFrames = cooldownFrames;
+                this.damageType = damageType;
+                this.fpCost = fpCost;
+                this.perfectMult = perfectMult;
+                this.goodMult = goodMult;
+                this.missMult = missMult;
+                this.targetType = targetType;
+                this.status = status;
+                this.statusChance = statusChance;
+            }
+            
+            getWindowSize(hitCount = 0) {
+                if (this.shrinkTable.length && hitCount < this.shrinkTable.length) {
+                    return this.shrinkTable[hitCount];
+                }
+                return this.perfectWindow[1] - this.perfectWindow[0];
+            }
+            
+            checkTiming(currentFrame, inputs, hitCount = 0) {
+                if (this.inputType === 'auto') {
+                    return { result: 'perfect', mult: this.perfectMult };
+                }
+                
+                const press = inputs.press || false;
+                
+                if (this.inputType === 'press' || this.inputType === 'multi_press') {
+                    if (currentFrame >= this.perfectWindow[0] && currentFrame < this.perfectWindow[1]) {
+                        return { result: 'perfect', mult: this.perfectMult };
+                    }
+                    for (let gw of this.goodWindows) {
+                        if (currentFrame >= gw[0] && currentFrame < gw[1]) {
+                            return { result: 'good', mult: this.goodMult };
+                        }
+                    }
+                    if (press) {
+                        return { result: 'miss', mult: this.missMult };
+                    }
+                } else if (this.inputType === 'mash') {
+                    if (inputs.mash && currentFrame % this.cooldownFrames === 0) {
+                        return { result: 'perfect', mult: this.goodMult };
+                    }
+                } else if (this.inputType === 'charge') {
+                    const hold = inputs.holdTime || 0;
+                    const mult = 1.0 + Math.min(1.0, hold / 120.0);
+                    if (hold > 10) {
+                        return { result: 'good', mult: mult };
+                    }
+                } else if (this.inputType === 'rotate') {
+                    const rots = inputs.rotations || 0;
+                    if (rots >= 8) {
+                        return { result: 'perfect', mult: this.perfectMult };
+                    } else if (rots >= 4) {
+                        return { result: 'good', mult: this.goodMult };
+                    }
+                }
+                return null;
+            }
+            
+            getCueAlpha(currentFrame) {
+                const center = (this.perfectWindow[0] + this.perfectWindow[1]) / 2;
+                const dist = Math.abs(currentFrame - center);
+                const halfWin = (this.perfectWindow[1] - this.perfectWindow[0]) / 2;
+                const alpha = Math.max(0, 1 - dist / halfWin);
+                return alpha;
+            }
+        }
+        
+        // ===== MOVES DATABASE =====
+        const MOVES = {
+            hammer: new ActionCommand('Hammer', 120, [50, 57], [[42, 50], [57, 65]], 'press', [], 1, 0, 'weapon', 0, 2.0, 1.5),
+            punch: new ActionCommand('Punch', 100, [40, 47], [[35, 40], [47, 52]], 'press', [], 1, 0, 'weapon'),
+            parasol: new ActionCommand('Parasol', 110, [45, 52], [[40, 45], [52, 57]], 'press', [], 1, 0, 'weapon'),
+            arm_cannon: new ActionCommand('Arm Cannon', 130, [55, 62], [[50, 55], [62, 67]], 'press', [], 1, 0, 'weapon'),
+            bite: new ActionCommand('Bite', 80, [0, 0], [], 'auto', [], 1, 0, 'weapon', 0, 2.0, 1.5, 1.0, 'single', 'poison', 0.2),
+            hammer_throw: new ActionCommand('Hammer Throw', 120, [0, 0], [], 'auto', [], 1, 0, 'weapon'),
+            headbonk: new ActionCommand('Headbonk', 90, [0, 0], [], 'auto', [], 1, 0, 'weapon'),
+            super_jump: new ActionCommand('Super Jump', 180, [10, 70], [[5, 10], [70, 75]], 'multi_press', [60, 30, 26, 22, 18, 14, 10, 8, 7, 6, 5, 4, 3, 2], 20, 0, 'jump', 6),
+            thunderbolt: new ActionCommand('Thunderbolt', 120, [110, 117], [[102, 110], [117, 125]], 'press', [], 1, 0, 'magic', 2, 2.0, 1.5, 1.0, 'all'),
+            snowy: new ActionCommand('Snowy', 140, [35, 42], [[30, 35], [42, 47]], 'rotate', [], 1, 0, 'magic', 5, 2.0, 1.5, 1.0, 'all'),
+            geno_beam: new ActionCommand('Geno Beam', 240, [0, 240], [], 'charge', [], 1, 0, 'magic', 3),
+            geno_whirl: new ActionCommand('Geno Whirl', 120, [50, 57], [[42, 50], [57, 65]], 'multi_press', [], 10, 0, 'magic', 8),
+            peach_bomb: new ActionCommand('Peach Bomb', 180, [20, 27], [], 'mash', [], 12, 8, 'magic', 6, 2.0, 1.5, 1.0, 'all'),
+            serenity: new ActionCommand('Serenity', 90, [30, 37], [[25, 30], [37, 42]], 'press', [], 1, 0, 'heal_party', 12),
+            bomb_toss: new ActionCommand('Bomb Toss', 120, [0, 0], [], 'auto', [], 1, 0, 'magic', 0, 2.0, 1.5, 1.0, 'single', 'sleep', 0.3),
+            hammer_rain: new ActionCommand('Hammer Rain', 120, [0, 0], [], 'auto', [], 1, 0, 'weapon', 0, 2.0, 1.5, 1.0, 'all'),
+            fire_breath: new ActionCommand('Fire Breath', 150, [0, 0], [], 'auto', [], 1, 0, 'magic', 0, 2.0, 1.5, 1.0, 'all'),
+            steal: new ActionCommand('Steal', 60, [0, 0], [], 'auto', [], 1, 0, 'steal'),
+            weird_mushroom: new ActionCommand('Weird Mushroom', 90, [0, 0], [], 'auto', [], 1, 0, 'heal'),
+            block: new ActionCommand('Block', 60, [25, 30], [[20, 25], [30, 35]], 'press', [], 1, 0, 'weapon', 0, 0.0, 0.5, 1.0)
+        };
+        
+        // ===== CHARACTER/ENEMY DATA =====
+        const CHAR_WEAPON = {
+            'Mario': 'hammer',
+            'Mallow': 'punch',
+            'Geno': 'arm_cannon',
+            'Peach': 'parasol',
+            'Croco': 'bite',
+            'HammerBro': 'hammer_throw'
+        };
+        
+        const CHAR_SPECIALS = {
+            'Mario': ['super_jump'],
+            'Mallow': ['thunderbolt', 'snowy'],
+            'Geno': ['geno_beam', 'geno_whirl'],
+            'Peach': ['peach_bomb', 'serenity'],
+            'Croco': ['bomb_toss'],
+            'HammerBro': ['hammer_rain']
+        };
+        
+        const PARTY_BASE_STATS = {
+            'Mario': { maxHp: 20, pa: 20, pd: 8, ma: 15, md: 10, speed: 12, wp: 15, fpMax: 30 },
+            'Mallow': { maxHp: 18, pa: 10, pd: 5, ma: 25, md: 15, speed: 8, wp: 0, fpMax: 30 },
+            'Geno': { maxHp: 25, pa: 15, pd: 10, ma: 20, md: 12, speed: 15, wp: 10, fpMax: 30 },
+            'Peach': { maxHp: 22, pa: 14, pd: 14, ma: 28, md: 22, speed: 22, wp: 7, fpMax: 35 },
+            'Croco': { maxHp: 35, pa: 22, pd: 18, ma: 12, md: 14, speed: 14, wp: 0, fpMax: 25 },
+            'HammerBro': { maxHp: 45, pa: 20, pd: 15, ma: 8, md: 10, speed: 28, wp: 12, fpMax: 20 }
+        };
+        
+        const ENEMY_STATS = {
+            'Goomba': { maxHp: 16, pa: 9, pd: 1, ma: 0, md: 1, speed: 8 },
+            'HammerBro': { maxHp: 50, pa: 18, pd: 10, ma: 0, md: 8, speed: 25 },
+            'Croco': { maxHp: 320, pa: 25, pd: 25, ma: 30, md: 18, speed: 16 },
+            'Bowser': { maxHp: 700, pa: 50, pd: 40, ma: 40, md: 30, speed: 20 }
+        };
+        
+        const XP_REWARDS = {
+            'goomba': 15,
+            'hammerbros': 120,
+            'croco': 250,
+            'bowser': 500
+        };
+        
+        // ===== PARTICLE CLASS =====
+        class Particle {
+            constructor(x, y, vx, vy, color, life) {
+                this.x = x;
+                this.y = y;
+                this.vx = vx;
+                this.vy = vy;
+                this.color = color;
+                this.life = life;
+                this.maxLife = life;
+            }
+            
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.vy += 0.15;
+                this.vx *= 0.97;
+                this.life -= 1;
+                return this.life > 0;
+            }
+        }
+        
+        // ===== ENTITY CLASS =====
+        class Entity {
+            constructor(name, maxHp, pa, pd, ma = 0, md = 0, speed = 10, wp = 0, fpMax = 30, pos = {x: 0, y: 0}) {
+                this.name = name;
+                this.maxHp = maxHp;
+                this.hp = maxHp;
+                this.pa = pa;
+                this.pd = pd;
+                this.ma = ma;
+                this.md = md;
+                this.speed = speed;
+                this.wp = wp;
+                this.fp = fpMax;
+                this.fpMax = fpMax;
+                this.pos = pos;
+                this.alive = true;
+                this.ai = null;
+                this.status = {};
+                this.blocking = false;
+                this.level = 1;
+                this.xp = 0;
+                this.nextLevelXp = 100;
+            }
+            
+            damage(amount) {
+                this.hp = Math.max(0, this.hp - amount);
+                if (this.hp === 0) {
+                    this.alive = false;
+                }
+            }
+        }
+        
+        // ===== ENEMY AI CLASS =====
+        class EnemyAI {
+            constructor(enemyType) {
+                this.type = enemyType;
+                this.turnCount = 0;
+            }
+            
+            getAction(battleState) {
+                this.turnCount++;
+                let moves = [];
+                
+                if (this.type === 'Goomba') {
+                    moves = ['bite'];
+                } else if (this.type === 'HammerBro') {
+                    moves = this.turnCount % 3 === 0 ? ['hammer_throw', 'hammer_rain'] : ['hammer_throw'];
+                } else if (this.type === 'Croco') {
+                    moves = battleState.myHpPct < 0.3 ? ['bomb_toss', 'steal'] : ['bite', 'steal'];
+                } else if (this.type === 'Bowser') {
+                    moves = battleState.myHpPct < 0.5 ? ['fire_breath'] : ['bite', 'headbonk'];
+                } else {
+                    moves = ['bite'];
+                }
+                
+                const moveName = moves[Math.floor(Math.random() * moves.length)];
+                
+                const aliveParty = battleState.party.filter(p => p.alive);
+                if (aliveParty.length === 0) {
+                    return { type: 'flee' };
+                }
+                
+                const target = aliveParty.reduce((min, p) => 
+                    (p.hp / p.maxHp < min.hp / min.maxHp) ? p : min, aliveParty[0]
+                );
+                
+                return { move: moveName, target: target };
+            }
+        }
+        
+        // ===== BATTLE STATE CLASS =====
+        class BattleState {
+            constructor() {
+                this.resetGame();
+            }
+            
+            resetGame() {
+                this.party = [];
+                this.enemies = [];
+                this.turnQueue = [];
+                this.currentActorIndex = 0;
+                this.currentActor = null;
+                this.phase = 'main_menu';
+                this.battlePhase = 'menu';
+                this.menuOptions = [];
+                this.menuSel = 0;
+                this.targetSel = 0;
+                this.animFrame = 0;
+                this.currentMove = null;
+                this.currentTarget = null;
+                this.hitCount = 0;
+                this.totalMultiplier = 1.0;
+                this.blockResult = 1.0;
+                this.actionResults = [];
+                this.particles = [];
+                this.popups = [];
+                this.inputs = { press: false, mash: false, holdTime: 0, rotations: 0 };
+                this.prevDir = -1;
+                this.coins = 100;
+                this.items = { 'Mushroom': 3, 'Honey Syrup': 1 };
+                this.unlocked = { croco: false, hammerbro: false, peach: false };
+                this.enemyType = null;
+                this.resetParty();
+            }
+            
+            resetParty() {
+                this.party = [];
+                const baseNames = ['Mario', 'Mallow', 'Geno'];
+                baseNames.forEach((name, i) => {
+                    const stats = PARTY_BASE_STATS[name];
+                    const p = new Entity(name, stats.maxHp, stats.pa, stats.pd, stats.ma, stats.md, stats.speed, stats.wp, stats.fpMax, { x: 100 + i * 55, y: 450 });
+                    p.level = 1;
+                    p.xp = 0;
+                    p.nextLevelXp = 100;
+                    p.ai = null;
+                    this.party.push(p);
+                });
+            }
+            
+            setPartyPreset(preset) {
+                this.resetParty();
+                if (preset === 'peach' && this.unlocked.peach) {
+                    this.addPartyMember('Peach');
+                } else if (preset === 'croco' && this.unlocked.croco) {
+                    this.addPartyMember('Croco');
+                } else if (preset === 'hammerbro' && this.unlocked.hammerbro) {
+                    this.addPartyMember('HammerBro');
+                }
+            }
+            
+            addPartyMember(name) {
+                if (!PARTY_BASE_STATS[name]) return;
+                const stats = PARTY_BASE_STATS[name];
+                const posX = 100 + this.party.length * 55;
+                const p = new Entity(name, stats.maxHp, stats.pa, stats.pd, stats.ma, stats.md, stats.speed, stats.wp, stats.fpMax, { x: posX, y: 450 });
+                p.level = 3;
+                p.xp = 0;
+                p.nextLevelXp = 150;
+                p.ai = null;
+                this.party.push(p);
+            }
+            
+            newBattle(enemyType) {
+                this.enemies = [];
+                this.enemyType = enemyType;
+                
+                if (enemyType === 'goomba') {
+                    const stats = ENEMY_STATS['Goomba'];
+                    const e = new Entity('Goomba', stats.maxHp, stats.pa, stats.pd, stats.ma, stats.md, stats.speed, 0, 0, { x: 550, y: 150 });
+                    e.ai = new EnemyAI('Goomba');
+                    this.enemies.push(e);
+                } else if (enemyType === 'hammerbros') {
+                    const stats = ENEMY_STATS['HammerBro'];
+                    for (let i = 0; i < 2; i++) {
+                        const e = new Entity('HammerBro', stats.maxHp, stats.pa, stats.pd, stats.ma, stats.md, stats.speed, 0, 0, { x: 530 + i * 60, y: 150 });
+                        e.ai = new EnemyAI('HammerBro');
+                        this.enemies.push(e);
+                    }
+                } else if (enemyType === 'croco') {
+                    const stats = ENEMY_STATS['Croco'];
+                    const e = new Entity('Croco', stats.maxHp, stats.pa, stats.pd, stats.ma, stats.md, stats.speed, 0, 0, { x: 550, y: 150 });
+                    e.ai = new EnemyAI('Croco');
+                    this.enemies.push(e);
+                } else if (enemyType === 'bowser') {
+                    const stats = ENEMY_STATS['Bowser'];
+                    const e = new Entity('Bowser', stats.maxHp, stats.pa, stats.pd, stats.ma, stats.md, stats.speed, 0, 0, { x: 550, y: 120 });
+                    e.ai = new EnemyAI('Bowser');
+                    this.enemies.push(e);
+                }
+                
+                this.actionResults = [];
+                this.particles = [];
+                this.popups = [];
+                this.rebuildTurnQueue();
+                this.battlePhase = 'menu';
+                this.phase = 'battle';
+            }
+            
+            rebuildTurnQueue() {
+                const alive = [...this.party, ...this.enemies].filter(a => a.alive);
+                this.turnQueue = alive.sort((a, b) => (b.speed + Math.random() * 0.1) - (a.speed + Math.random() * 0.1));
+                this.currentActorIndex = 0;
+                if (this.turnQueue.length > 0) {
+                    this.currentActor = this.turnQueue[0];
+                    this.buildMenuOptions();
+                }
+            }
+            
+            buildMenuOptions() {
+                const actor = this.currentActor;
+                if (actor.ai !== null) return;
+                
+                this.menuOptions = [CHAR_WEAPON[actor.name] || 'punch'];
+                
+                const specials = CHAR_SPECIALS[actor.name] || [];
+                specials.forEach(s => {
+                    const move = MOVES[s];
+                    if (actor.fp >= move.fpCost) {
+                        this.menuOptions.push(s);
+                    }
+                });
+                
+                if (Object.values(this.items).reduce((a, b) => a + b, 0) > 0) {
+                    this.menuOptions.push('item');
+                }
+                
+                this.menuOptions.push('defend');
+                this.menuSel = 0;
+            }
+            
+            handleStatus(actor) {
+                let skip = false;
+                
+                if (actor.status.sleep) {
+                    actor.status.sleep--;
+                    if (actor.status.sleep <= 0) {
+                        delete actor.status.sleep;
+                    } else {
+                        skip = true;
+                    }
+                }
+                
+                if (actor.status.poison) {
+                    const dmg = Math.floor(actor.maxHp * 0.05);
+                    actor.damage(dmg);
+                    this.popups.push({
+                        text: `Poison! -${dmg}`,
+                        x: actor.pos.x,
+                        y: actor.pos.y - 30,
+                        color: PURPLE,
+                        life: 60,
+                        vy: -1
+                    });
+                    actor.status.poison--;
+                    if (actor.status.poison <= 0) {
+                        delete actor.status.poison;
+                    }
+                }
+                
+                if (actor.status.mute) {
+                    actor.status.mute--;
+                    if (actor.status.mute <= 0) {
+                        delete actor.status.mute;
+                    }
+                }
+                
+                return skip;
+            }
+            
+            playerSelectOption(opt) {
+                if (opt === 'defend') {
+                    this.currentActor.blocking = true;
+                    this.advanceTurn();
+                    return;
+                } else if (opt === 'item') {
+                    const actor = this.currentActor;
+                    if (this.items['Mushroom'] > 0) {
+                        const heal = 40;
+                        actor.hp = Math.min(actor.maxHp, actor.hp + heal);
+                        this.items['Mushroom']--;
+                        this.actionResults.push({
+                            actor: actor.name,
+                            move: 'Used Mushroom',
+                            heal: heal
+                        });
+                    } else if (this.items['Honey Syrup'] > 0) {
+                        const heal = 30;
+                        actor.fp = Math.min(actor.fpMax, actor.fp + heal);
+                        this.items['Honey Syrup']--;
+                        this.actionResults.push({
+                            actor: actor.name,
+                            move: 'Used Honey Syrup',
+                            heal: heal
+                        });
+                    }
+                    this.advanceTurn();
+                    return;
+                }
+                
+                const moveKey = opt;
+                const move = MOVES[moveKey];
+                
+                if (this.currentActor.fp < move.fpCost) return;
+                
+                this.currentActor.fp -= move.fpCost;
+                this.currentMove = move;
+                
+                if (move.targetType === 'single') {
+                    this.battlePhase = 'target_select';
+                    this.targetSel = 0;
+                    const numEnemies = this.enemies.length;
+                    while (numEnemies > 0 && !this.enemies[this.targetSel].alive) {
+                        this.targetSel = (this.targetSel + 1) % numEnemies;
+                    }
+                } else {
+                    this.battlePhase = 'animating';
+                    this.animFrame = 0;
+                    this.hitCount = 0;
+                    this.totalMultiplier = 1.0;
+                }
+            }
+            
+            enemyGetAction() {
+                const state = this.getBattleState();
+                return this.currentActor.ai.getAction(state);
+            }
+            
+            getBattleState() {
+                return {
+                    party: this.party,
+                    enemies: this.enemies,
+                    inventory: this.items,
+                    myHpPct: this.currentActor.hp / this.currentActor.maxHp
+                };
+            }
+            
+            updateBattle() {
+                if (this.battlePhase === 'animating') {
+                    this.animFrame++;
+                    
+                    const result = this.currentMove.checkTiming(this.animFrame, this.inputs, this.hitCount);
+                    if (result) {
+                        this.totalMultiplier *= result.mult;
+                        this.hitCount++;
+                        console.log(`${this.currentActor.name}: ${result.result} hit! (${result.mult}x)`);
+                        
+                        // Visual feedback
+                        const feedbackText = result.result.toUpperCase();
+                        const feedbackColor = result.result === 'perfect' ? GREEN : result.result === 'good' ? YELLOW : RED;
+                        this.popups.push({
+                            text: feedbackText,
+                            x: this.currentActor.pos.x + 20,
+                            y: this.currentActor.pos.y - 40,
+                            color: feedbackColor,
+                            life: 30,
+                            vy: -2
+                        });
+                        
+                        // Sound feedback
+                        if (result.result === 'perfect') {
+                            playPerfect();
+                        } else if (result.result === 'good') {
+                            playGood();
+                        } else {
+                            playMiss();
+                        }
+                    }
+                    
+                    if (this.animFrame % 4 === 0 && ['magic', 'jump'].includes(this.currentMove.damageType)) {
+                        const px = this.currentActor.pos.x;
+                        const py = this.currentActor.pos.y;
+                        for (let i = 0; i < 4; i++) {
+                            const vx = (Math.random() * 6) - 3;
+                            const vy = Math.random() * -4;
+                            this.particles.push(new Particle(px + 25, py + 25, vx, vy, YELLOW, 40));
+                        }
+                    }
+                    
+                    if (this.currentActor.ai !== null && this.currentTarget.blocking && this.blockResult === 1.0) {
+                        const blockRes = MOVES.block.checkTiming(this.animFrame, this.inputs, 0);
+                        if (blockRes) {
+                            this.blockResult = blockRes.mult;
+                            playBlock();
+                            const blockText = blockRes.mult === 0.0 ? 'PERFECT BLOCK' : blockRes.mult === 0.5 ? 'GOOD BLOCK' : 'MISS BLOCK';
+                            const blockColor = blockRes.mult === 0.0 ? GREEN : blockRes.mult === 0.5 ? YELLOW : RED;
+                            this.popups.push({
+                                text: blockText,
+                                x: this.currentTarget.pos.x + 20,
+                                y: this.currentTarget.pos.y - 40,
+                                color: blockColor,
+                                life: 30,
+                                vy: -2
+                            });
+                        }
+                    }
+                    
+                    if (this.animFrame >= this.currentMove.animFrames ||
+                        (this.currentMove.maxHits && this.hitCount >= this.currentMove.maxHits)) {
+                        this.resolveAction();
+                        this.advanceTurn();
+                    }
+                }
+            }
+            
+            resolveAction() {
+                const actor = this.currentActor;
+                const move = this.currentMove;
+                let mult = this.totalMultiplier;
+                
+                if (actor.ai !== null && this.currentTarget && this.currentTarget.blocking) {
+                    mult *= this.blockResult;
+                }
+                
+                let targets = [];
+                
+                if (move.damageType === 'steal') {
+                    const total = Object.values(this.items).reduce((a, b) => a + b, 0);
+                    if (total > 0) {
+                        const itemKeys = [];
+                        for (let k in this.items) {
+                            for (let i = 0; i < this.items[k]; i++) {
+                                itemKeys.push(k);
+                            }
+                        }
+                        const stolen = itemKeys[Math.floor(Math.random() * itemKeys.length)];
+                        this.items[stolen]--;
+                        this.actionResults.push({
+                            actor: actor.name,
+                            move: `Stole ${stolen}!`,
+                            steal: true
+                        });
+                    }
+                    return;
+                } else if (move.damageType === 'heal') {
+                    const amt = Math.floor((50 + Math.floor(Math.random() * 41) + 30) * mult);
+                    actor.hp = Math.min(actor.maxHp, actor.hp + amt);
+                    this.actionResults.push({
+                        actor: actor.name,
+                        move: move.name,
+                        heal: amt
+                    });
+                    this.popups.push({
+                        text: `+${amt}`,
+                        x: actor.pos.x + 10,
+                        y: actor.pos.y - 20,
+                        color: GREEN,
+                        life: 60,
+                        vy: -1
+                    });
+                    return;
+                } else if (move.damageType === 'heal_party') {
+                    const amt = Math.floor((25 + Math.floor(Math.random() * 11) + 10) * mult);
+                    this.party.filter(p => p.alive).forEach(p => {
+                        p.hp = Math.min(p.maxHp, p.hp + amt);
+                        this.popups.push({
+                            text: `+${amt}`,
+                            x: p.pos.x + 10,
+                            y: p.pos.y - 20,
+                            color: GREEN,
+                            life: 60,
+                            vy: -1
+                        });
+                    });
+                    this.actionResults.push({
+                        actor: actor.name,
+                        move: move.name,
+                        heal: 'Party'
+                    });
+                    return;
+                }
+                
+                if (move.targetType === 'all') {
+                    targets = actor.ai === null ? 
+                        this.enemies.filter(t => t.alive) : 
+                        this.party.filter(t => t.alive);
+                } else {
+                    targets = this.currentTarget && this.currentTarget.alive ? [this.currentTarget] : [];
+                }
+                
+                targets.forEach(target => {
+                    const baseAtk = move.damageType === 'weapon' ? actor.pa + actor.wp : actor.ma;
+                    const baseDef = move.damageType === 'weapon' ? target.pd : target.md;
+                    const pVar = Math.floor(Math.random() * 9) - 4;
+                    const baseDmg = Math.max(1, baseAtk + pVar - baseDef);
+                    let dmg = Math.floor(baseDmg * mult);
+                    
+                    if (move.damageType === 'jump') {
+                        dmg = Math.floor((baseAtk + 25 + this.hitCount * 3 - baseDef) * mult);
+                    }
+                    
+                    target.damage(dmg);
+                    playHit();
+                    
+                    this.popups.push({
+                        text: String(dmg),
+                        x: target.pos.x + 15 - (String(dmg).length * 4),
+                        y: target.pos.y - 25,
+                        color: RED,
+                        life: 75,
+                        vy: -2
+                    });
+                    
+                    if (move.status && Math.random() < move.statusChance) {
+                        target.status[move.status] = 3;
+                    }
+                    
+                    this.actionResults.push({
+                        actor: actor.name,
+                        move: move.name,
+                        target: target.name,
+                        damage: dmg
+                    });
+                });
+                
+                if (actor.ai !== null && this.currentTarget) {
+                    this.currentTarget.blocking = false;
+                }
+                
+                this.blockResult = 1.0;
+            }
+            
+            advanceTurn() {
+                if (this.enemies.every(e => !e.alive)) {
+                    this.awardXp();
+                    
+                    if (this.enemyType === 'croco') {
+                        this.unlocked.croco = true;
+                    } else if (this.enemyType === 'hammerbros') {
+                        this.unlocked.hammerbro = true;
+                    } else if (this.enemyType === 'bowser') {
+                        this.unlocked.peach = true;
+                    }
+                    
+                    this.actionResults.push({
+                        actor: 'VICTORY!',
+                        move: `${this.enemyType.toUpperCase()} Defeated!`
+                    });
+                    
+                    setTimeout(() => {
+                        this.phase = 'main_menu';
+                    }, 2000);
+                    return;
+                }
+                
+                if (this.party.every(p => !p.alive)) {
+                    this.actionResults.push({
+                        actor: 'GAME OVER!',
+                        move: 'Try Again'
+                    });
+                    
+                    setTimeout(() => {
+                        this.newBattle('goomba');
+                    }, 2000);
+                    return;
+                }
+                
+                this.currentActorIndex = (this.currentActorIndex + 1) % this.turnQueue.length;
+                if (this.currentActorIndex >= this.turnQueue.length) {
+                    this.rebuildTurnQueue();
+                    return;
+                }
+                
+                this.currentActor = this.turnQueue[this.currentActorIndex];
+                
+                if (this.handleStatus(this.currentActor)) {
+                    this.actionResults.push({
+                        actor: this.currentActor.name,
+                        move: 'Status Skip...'
+                    });
+                    this.advanceTurn();
+                    return;
+                }
+                
+                if (this.currentActor.ai === null) {
+                    this.battlePhase = 'menu';
+                    this.buildMenuOptions();
+                } else {
+                    this.battlePhase = 'animating';
+                    const action = this.enemyGetAction();
+                    
+                    if (action.type === 'flee') {
+                        this.currentActor.alive = false;
+                        this.actionResults.push({
+                            actor: this.currentActor.name,
+                            move: 'Fled!'
+                        });
+                        this.advanceTurn();
+                        return;
+                    }
+                    
+                    this.currentMove = MOVES[action.move];
+                    this.currentTarget = action.target;
+                    this.animFrame = 0;
+                    this.hitCount = 1;
+                    this.totalMultiplier = 1.0;
+                }
+            }
+            
+            awardXp() {
+                const reward = XP_REWARDS[this.enemyType];
+                const aliveCount = this.party.filter(p => p.alive).length;
+                const share = Math.floor(reward / Math.max(1, aliveCount));
+                
+                this.party.filter(p => p.alive).forEach(p => {
+                    p.xp += share;
+                    this.doLevelUp(p);
+                });
+            }
+            
+            doLevelUp(entity) {
+                while (entity.xp >= entity.nextLevelXp) {
+                    entity.xp -= entity.nextLevelXp;
+                    entity.level++;
+                    entity.nextLevelXp = Math.floor(entity.nextLevelXp * 1.5 + 50);
+                    
+                    entity.maxHp += Math.floor(Math.random() * 17) + 12;
+                    entity.pa += Math.floor(Math.random() * 4) + 1;
+                    entity.pd += Math.floor(Math.random() * 3) + 1;
+                    entity.ma += Math.floor(Math.random() * 5) + 2;
+                    entity.md += Math.floor(Math.random() * 4) + 1;
+                    entity.speed += Math.floor(Math.random() * 3);
+                    entity.fpMax += Math.floor(Math.random() * 13) + 8;
+                    
+                    entity.hp = entity.maxHp;
+                    entity.fp = entity.fpMax;
+                    
+                    this.popups.push({
+                        text: `Lv${entity.level}!`,
+                        x: entity.pos.x,
+                        y: entity.pos.y - 50,
+                        color: YELLOW,
+                        life: 120,
+                        vy: -1
+                    });
+                    
+                    this.actionResults.push({
+                        actor: entity.name,
+                        move: `Leveled to ${entity.level}!`
+                    });
+                }
+            }
+            
+            update() {
+                if (this.phase === 'battle' && this.battlePhase !== 'menu' && this.battlePhase !== 'target_select') {
+                    this.updateBattle();
+                }
+                
+                this.particles = this.particles.filter(p => p.update());
+                
+                this.popups.forEach(popup => {
+                    popup.y += popup.vy;
+                    popup.vy += 0.08;
+                    popup.life--;
+                });
+                this.popups = this.popups.filter(p => p.life > 0);
+            }
+            
+            draw(ctx) {
+                ctx.fillStyle = BLACK;
+                ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+                
+                if (this.phase === 'main_menu') {
+                    this.drawMainMenu(ctx);
+                } else if (this.phase === 'battle') {
+                    this.drawBattle(ctx);
+                }
+                
+                this.particles.forEach(p => {
+                    const size = Math.max(1, Math.floor(p.life / p.maxLife * 4));
+                    ctx.fillStyle = p.color;
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
+                    ctx.fill();
+                });
+                
+                this.popups.forEach(popup => {
+                    ctx.fillStyle = popup.color;
+                    ctx.font = '16px Courier New';
+                    ctx.fillText(popup.text, popup.x, popup.y);
+                });
+            }
+            
+            drawMainMenu(ctx) {
+                ctx.fillStyle = WHITE;
+                ctx.font = '32px Courier New';
+                ctx.fillText('BATTLES:', 50, 80);
+                
+                ctx.fillStyle = YELLOW;
+                ctx.font = '20px Courier New';
+                let y = 115;
+                ctx.fillText('1. Goomba', 70, y); y += 35;
+                ctx.fillText('2. Hammer Bros Duo', 70, y); y += 35;
+                ctx.fillText('3. Croco', 70, y); y += 35;
+                ctx.fillText('4. Bowser Boss', 70, y); y += 50;
+                
+                ctx.fillStyle = WHITE;
+                ctx.font = '32px Courier New';
+                ctx.fillText('PARTY PRESETS:', 50, y); y += 50;
+                
+                ctx.fillStyle = YELLOW;
+                ctx.font = '20px Courier New';
+                ctx.fillText('5. Default (Mario+Mallow+Geno)', 70, y); y += 35;
+                
+                if (this.unlocked.peach) {
+                    ctx.fillText('6. Peach Party', 70, y); y += 35;
+                }
+                if (this.unlocked.croco) {
+                    ctx.fillText('7. Croco Party', 70, y); y += 35;
+                }
+                if (this.unlocked.hammerbro) {
+                    ctx.fillText('8. HammerBro Party', 70, y); y += 35;
+                }
+                
+                y += 20;
+                ctx.fillStyle = WHITE;
+                ctx.fillText(`Coins: ${this.coins}`, 50, y); y += 25;
+                ctx.fillText(`R=Reset | Unlocks: Peach:${this.unlocked.peach} Croco:${this.unlocked.croco} HB:${this.unlocked.hammerbro}`, 50, y);
+            }
+            
+            drawBattle(ctx) {
+                const colors = {
+                    'Mario': BLUE,
+                    'Mallow': CYAN,
+                    'Geno': YELLOW,
+                    'Peach': PINK,
+                    'Croco': ORANGE,
+                    'HammerBro': RED
+                };
+                
+                this.party.forEach(p => {
+                    if (!p.alive) return;
+                    
+                    const col = colors[p.name] || GREEN;
+                    let sizeMod = 0;
+                    if (p === this.currentActor && this.battlePhase === 'animating') {
+                        sizeMod = Math.sin(this.animFrame * 0.2) * 3;
+                    }
+                    
+                    ctx.fillStyle = col;
+                    ctx.fillRect(
+                        p.pos.x + sizeMod,
+                        p.pos.y + sizeMod,
+                        50 - Math.abs(sizeMod) * 2,
+                        50 - Math.abs(sizeMod) * 2
+                    );
+                    
+                    const hpW = (p.hp / p.maxHp) * 100;
+                    ctx.fillStyle = GRAY;
+                    ctx.fillRect(p.pos.x, p.pos.y - 35, 100, 8);
+                    ctx.fillStyle = hpW > 30 ? GREEN : RED;
+                    ctx.fillRect(p.pos.x, p.pos.y - 35, hpW, 8);
+                    
+                    const fpW = (p.fp / p.fpMax) * 100;
+                    ctx.fillStyle = GRAY;
+                    ctx.fillRect(p.pos.x, p.pos.y - 25, 100, 6);
+                    ctx.fillStyle = BLUE;
+                    ctx.fillRect(p.pos.x, p.pos.y - 25, fpW, 6);
+                    
+                    const statusStr = Object.keys(p.status).join('/');
+                    const lvStr = `${p.name} Lv${p.level} ${statusStr}`;
+                    ctx.fillStyle = WHITE;
+                    ctx.font = '18px Courier New';
+                    ctx.fillText(lvStr, p.pos.x, p.pos.y - 60);
+                    ctx.fillText(`HP:${Math.floor(p.hp)}/${p.maxHp}`, p.pos.x, p.pos.y - 15);
+                });
+                
+                this.enemies.forEach(e => {
+                    if (!e.alive) return;
+                    
+                    const col = e.name === 'Bowser' ? PURPLE : RED;
+                    let sizeMod = 0;
+                    if (e === this.currentActor && this.battlePhase === 'animating') {
+                        sizeMod = Math.sin(this.animFrame * 0.2) * 3;
+                    }
+                    
+                    ctx.fillStyle = col;
+                    ctx.fillRect(
+                        e.pos.x + sizeMod,
+                        e.pos.y + sizeMod,
+                        60 - Math.abs(sizeMod) * 2,
+                        50 - Math.abs(sizeMod) * 2
+                    );
+                    
+                    const hpW = (e.hp / e.maxHp) * 120;
+                    ctx.fillStyle = GRAY;
+                    ctx.fillRect(e.pos.x - 20, e.pos.y - 25, 120, 10);
+                    ctx.fillStyle = hpW > 30 ? GREEN : RED;
+                    ctx.fillRect(e.pos.x - 20, e.pos.y - 25, hpW, 10);
+                    
+                    ctx.fillStyle = WHITE;
+                    ctx.font = '18px Courier New';
+                    ctx.fillText(`${e.name} HP:${Math.floor(e.hp)}`, e.pos.x - 20, e.pos.y - 40);
+                });
+                
+                if (this.battlePhase === 'menu' && this.currentActor.ai === null) {
+                    this.menuOptions.forEach((opt, i) => {
+                        const col = i === this.menuSel ? YELLOW : WHITE;
+                        const moveName = (opt !== 'defend' && opt !== 'item') ? MOVES[opt].name : opt.charAt(0).toUpperCase() + opt.slice(1);
+                        ctx.fillStyle = col;
+                        ctx.font = '28px Courier New';
+                        ctx.fillText(`${i + 1}. ${moveName}`, 50, 50 + i * 35);
+                    });
+                    
+                    ctx.fillStyle = WHITE;
+                    ctx.font = '16px Courier New';
+                    ctx.fillText('Arrows: Select | SPACE: Execute/Timing | S: Mash | SHIFT: Charge', 50, 300);
+                } else if (this.battlePhase === 'target_select') {
+                    if (this.enemies.length > 0) {
+                        const selectedE = this.enemies[this.targetSel];
+                        if (selectedE.alive) {
+                            ctx.fillStyle = YELLOW;
+                            ctx.beginPath();
+                            ctx.moveTo(selectedE.pos.x + 30, selectedE.pos.y - 30);
+                            ctx.lineTo(selectedE.pos.x + 20, selectedE.pos.y - 20);
+                            ctx.lineTo(selectedE.pos.x + 40, selectedE.pos.y - 20);
+                            ctx.fill();
+                        }
+                    }
+                    ctx.fillStyle = WHITE;
+                    ctx.font = '16px Courier New';
+                    ctx.fillText('Select Target: Left/Right Arrows, SPACE Confirm', 50, 300);
+                } else if (this.battlePhase === 'animating') {
+                    const isPlayer = this.currentActor.ai === null;
+                    const barX = isPlayer ? 100 : 450;
+                    const barW = 350;
+                    const prog = Math.min(1.0, this.animFrame / this.currentMove.animFrames);
+                    
+                    ctx.fillStyle = GRAY;
+                    ctx.fillRect(barX, 320, barW, 25);
+                    ctx.fillStyle = BLUE;
+                    ctx.fillRect(barX, 320, barW * prog, 25);
+                    
+                    const sweetSize = ((this.currentMove.perfectWindow[1] - this.currentMove.perfectWindow[0]) / this.currentMove.animFrames) * barW;
+                    const sweetPos = barX + (this.currentMove.perfectWindow[0] / this.currentMove.animFrames) * barW;
+                    ctx.fillStyle = GREEN;
+                    ctx.fillRect(sweetPos, 320, sweetSize, 25);
+                    
+                    const cursorPos = barX + prog * barW + Math.sin(this.animFrame * 0.4) * 15;
+                    ctx.fillStyle = WHITE;
+                    ctx.fillRect(cursorPos - 3, 320, 6, 25);
+                    
+                    const alpha = this.currentMove.getCueAlpha(this.animFrame);
+                    if (alpha > 0) {
+                        ctx.globalAlpha = alpha;
+                        ctx.fillStyle = YELLOW;
+                        ctx.font = '32px Courier New';
+                        const yCue = isPlayer ? 260 : 100;
+                        ctx.fillText('!', barX + barW / 2 - 10, yCue);
+                        ctx.globalAlpha = 1.0;
+                    }
+                    
+                    ctx.fillStyle = WHITE;
+                    ctx.font = '28px Courier New';
+                    const info = `${this.currentActor.name}: ${this.currentMove.name} | F:${this.animFrame} | Hits:${this.hitCount} | Mult:${this.totalMultiplier.toFixed(1)}x`;
+                    ctx.fillText(info, 50, 360);
+                    
+                    if (!isPlayer && this.currentTarget.blocking) {
+                        const bProg = Math.min(1.0, this.animFrame / 60);
+                        ctx.fillStyle = GRAY;
+                        ctx.fillRect(150, 400, 300, 20);
+                        ctx.fillStyle = BLUE;
+                        ctx.fillRect(150, 400, 300 * bProg, 20);
+                        const bSweet = 150 + (25 / 60) * 300;
+                        ctx.fillStyle = GREEN;
+                        ctx.fillRect(bSweet - 8, 400, 16, 20);
+                        ctx.fillStyle = WHITE;
+                        ctx.font = '18px Courier New';
+                        ctx.fillText('Block Now! (SPACE)', 50, 430);
+                    }
+                }
+                
+                this.actionResults.slice(-8).forEach((res, i) => {
+                    let col = WHITE;
+                    if (res.actor && res.actor.includes('VICTORY')) col = GREEN;
+                    else if (res.move && res.move.includes('Leveled')) col = YELLOW;
+                    else if (res.damage) col = RED;
+                    
+                    let line = `${res.actor || '?'}: ${res.move || '?'}`;
+                    if (res.heal) line += ` +${res.heal}`;
+                    else if (res.damage) line += ` ${res.damage}`;
+                    
+                    ctx.fillStyle = col;
+                    ctx.font = '16px Courier New';
+                    ctx.fillText(line.substring(0, 55), 50, SCREEN_HEIGHT - 150 + i * 18);
+                });
+                
+                ctx.fillStyle = WHITE;
+                ctx.font = '16px Courier New';
+                const info = `Coins: ${this.coins} | Mush:${this.items['Mushroom']} Honey:${this.items['Honey Syrup']}`;
+                ctx.fillText(info, 450, SCREEN_HEIGHT - 30);
+            }
+        }
+        
+        // ===== INPUT HANDLING =====
+        const keys = {};
+        
+        document.addEventListener('keydown', (e) => {
+            keys[e.key] = true;
+            
+            if (e.key === 'Escape') {
+                // Could add quit confirmation
+            }
+            
+            if (e.key === 'r' || e.key === 'R') {
+                game.resetGame();
+            }
+            
+            if (game.phase === 'main_menu') {
+                if (e.key === '1') game.newBattle('goomba');
+                else if (e.key === '2') game.newBattle('hammerbros');
+                else if (e.key === '3') game.newBattle('croco');
+                else if (e.key === '4') game.newBattle('bowser');
+                else if (e.key === '5') {
+                    game.setPartyPreset('default');
+                    game.newBattle('goomba');
+                } else if (e.key === '6' && game.unlocked.peach) {
+                    game.setPartyPreset('peach');
+                    game.newBattle('goomba');
+                } else if (e.key === '7' && game.unlocked.croco) {
+                    game.setPartyPreset('croco');
+                    game.newBattle('goomba');
+                } else if (e.key === '8' && game.unlocked.hammerbro) {
+                    game.setPartyPreset('hammerbro');
+                    game.newBattle('goomba');
+                }
+            } else if (game.phase === 'battle' && game.battlePhase === 'menu') {
+                if (e.key === 'ArrowUp') {
+                    game.menuSel = (game.menuSel - 1 + game.menuOptions.length) % game.menuOptions.length;
+                } else if (e.key === 'ArrowDown') {
+                    game.menuSel = (game.menuSel + 1) % game.menuOptions.length;
+                } else if (e.key === ' ') {
+                    e.preventDefault();
+                    game.playerSelectOption(game.menuOptions[game.menuSel]);
+                }
+            } else if (game.phase === 'battle' && game.battlePhase === 'target_select') {
+                const numEnemies = game.enemies.length;
+                if (numEnemies > 0) {
+                    if (e.key === 'ArrowLeft') {
+                        game.targetSel = (game.targetSel - 1 + numEnemies) % numEnemies;
+                        while (!game.enemies[game.targetSel].alive) {
+                            game.targetSel = (game.targetSel - 1 + numEnemies) % numEnemies;
+                        }
+                    } else if (e.key === 'ArrowRight') {
+                        game.targetSel = (game.targetSel + 1) % numEnemies;
+                        while (!game.enemies[game.targetSel].alive) {
+                            game.targetSel = (game.targetSel + 1) % numEnemies;
+                        }
+                    } else if (e.key === ' ') {
+                        e.preventDefault();
+                        game.currentTarget = game.enemies[game.targetSel];
+                        game.battlePhase = 'animating';
+                        game.animFrame = 0;
+                        game.hitCount = 0;
+                        game.totalMultiplier = 1.0;
+                    }
+                }
+            }
+        });
+        
+        document.addEventListener('keyup', (e) => {
+            keys[e.key] = false;
+        });
+        
+        // ===== GAME LOOP =====
+        const game = new BattleState();
+        
+        function gameLoop() {
+            // Update inputs
+            game.inputs.press = keys[' '] || false;
+            game.inputs.mash = keys['s'] || keys['S'] || false;
+            
+            if (keys['Shift']) {
+                game.inputs.holdTime++;
+            } else {
+                game.inputs.holdTime = 0;
+            }
+            
+            // Rotation detection
+            const dirs = ['ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft'];
+            let currDir = -1;
+            for (let i = 0; i < dirs.length; i++) {
+                if (keys[dirs[i]]) {
+                    currDir = i;
+                    break;
+                }
+            }
+            const anyArrow = dirs.some(d => keys[d]);
+            if (anyArrow && currDir !== game.prevDir && currDir !== -1) {
+                game.inputs.rotations++;
+            }
+            game.prevDir = currDir;
+            
+            // Update and draw
+            game.update();
+            game.draw(ctx);
+            
+            requestAnimationFrame(gameLoop);
+        }
+        
+        // Start the game
+        gameLoop();
+    </script>
+</body>
+</html>
